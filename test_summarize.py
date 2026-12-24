@@ -1,0 +1,160 @@
+import io
+import unittest
+import urllib.error
+from contextlib import redirect_stdout
+from unittest.mock import MagicMock, patch
+
+import summarize
+
+SAMPLE_RSS = b"""<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015"
+      xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <yt:videoId>newest123</yt:videoId>
+    <title>Newest Video</title>
+  </entry>
+  <entry>
+    <yt:videoId>oldest456</yt:videoId>
+    <title>Oldest Video</title>
+  </entry>
+</feed>
+"""
+
+
+def make_response(data: bytes) -> MagicMock:
+    resp = MagicMock()
+    resp.read.return_value = data
+    resp.__enter__.return_value = resp
+    resp.__exit__.return_value = False
+    return resp
+
+
+def make_http_error(code: int, msg: str = "Error") -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(
+        url="https://www.youtube.com/feeds/videos.xml?channel_id=UC123",
+        code=code,
+        msg=msg,
+        hdrs=None,
+        fp=None,
+    )
+
+
+class TestFetchRssEntries(unittest.TestCase):
+    @patch("summarize.urllib.request.urlopen")
+    def test_returns_entries_oldest_first(self, mock_urlopen: MagicMock) -> None:
+        mock_urlopen.return_value = make_response(SAMPLE_RSS)
+
+        entries = summarize.fetch_rss_entries("UC123")
+
+        self.assertEqual(
+            entries,
+            [
+                {
+                    "id": "oldest456",
+                    "title": "Oldest Video",
+                    "url": "https://www.youtube.com/watch?v=oldest456",
+                },
+                {
+                    "id": "newest123",
+                    "title": "Newest Video",
+                    "url": "https://www.youtube.com/watch?v=newest123",
+                },
+            ],
+        )
+        self.assertEqual(mock_urlopen.call_count, 1)
+
+    @patch("summarize.time.sleep")
+    @patch("summarize.urllib.request.urlopen")
+    def test_retries_transient_503_then_succeeds(
+        self, mock_urlopen: MagicMock, mock_sleep: MagicMock
+    ) -> None:
+        mock_urlopen.side_effect = [
+            make_http_error(503, "Service Unavailable"),
+            make_http_error(503, "Service Unavailable"),
+            make_response(SAMPLE_RSS),
+        ]
+
+        entries = summarize.fetch_rss_entries("UC123", max_attempts=3, base_delay=5.0)
+
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(mock_urlopen.call_count, 3)
+        self.assertEqual(mock_sleep.call_args_list, [((5.0,),), ((10.0,),)])
+
+    @patch("summarize.time.sleep")
+    @patch("summarize.urllib.request.urlopen")
+    def test_retries_url_error_then_succeeds(
+        self, mock_urlopen: MagicMock, mock_sleep: MagicMock
+    ) -> None:
+        mock_urlopen.side_effect = [
+            urllib.error.URLError("temporary failure"),
+            make_response(SAMPLE_RSS),
+        ]
+
+        entries = summarize.fetch_rss_entries("UC123", max_attempts=3, base_delay=2.0)
+
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(mock_urlopen.call_count, 2)
+        mock_sleep.assert_called_once_with(2.0)
+
+    @patch("summarize.time.sleep")
+    @patch("summarize.urllib.request.urlopen")
+    def test_does_not_retry_404(
+        self, mock_urlopen: MagicMock, mock_sleep: MagicMock
+    ) -> None:
+        mock_urlopen.side_effect = make_http_error(404, "Not Found")
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            summarize.fetch_rss_entries("UC123", max_attempts=3, base_delay=5.0)
+
+        self.assertEqual(ctx.exception.code, 404)
+        self.assertEqual(mock_urlopen.call_count, 1)
+        mock_sleep.assert_not_called()
+
+    @patch("summarize.time.sleep")
+    @patch("summarize.urllib.request.urlopen")
+    def test_raises_after_exhausting_retries(
+        self, mock_urlopen: MagicMock, mock_sleep: MagicMock
+    ) -> None:
+        mock_urlopen.side_effect = make_http_error(503, "Service Unavailable")
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            summarize.fetch_rss_entries("UC123", max_attempts=3, base_delay=5.0)
+
+        self.assertEqual(ctx.exception.code, 503)
+        self.assertEqual(mock_urlopen.call_count, 3)
+        self.assertEqual(mock_sleep.call_args_list, [((5.0,),), ((10.0,),)])
+
+
+class TestMainRssFailure(unittest.TestCase):
+    @patch("summarize.save_seen_videos")
+    @patch("summarize.fetch_rss_entries")
+    @patch("summarize.load_seen_videos", return_value=["already_seen"])
+    @patch("summarize.load_dotenv")
+    @patch(
+        "summarize.os.environ",
+        {
+            "YOUTUBE_CHANNEL_ID": "UC123",
+            "GEMINI_API_KEY": "fake-key",
+            "DISCORD_WEBHOOK_URL": "https://discord.com/api/webhooks/fake",
+        },
+    )
+    @patch("sys.argv", ["summarize.py"])
+    def test_main_exits_cleanly_on_rss_failure(
+        self,
+        _mock_dotenv: MagicMock,
+        _mock_load_seen: MagicMock,
+        mock_fetch_rss: MagicMock,
+        mock_save_seen: MagicMock,
+    ) -> None:
+        mock_fetch_rss.side_effect = make_http_error(503, "Service Unavailable")
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            summarize.main()
+
+        self.assertIn("Failed to fetch RSS feed after retries", buf.getvalue())
+        mock_save_seen.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
