@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -47,12 +48,39 @@ def save_seen_videos(video_ids: list[str]) -> None:
         json.dump(video_ids[-100:], f, indent=2)
 
 
-def fetch_rss_entries(channel_id: str) -> list[dict[str, str]]:
+def fetch_rss_entries(
+    channel_id: str, max_attempts: int = 3, base_delay: float = 5.0
+) -> list[dict[str, str]]:
     """Fetch and parse YouTube channel RSS feed entries, oldest first."""
     rss_url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
     req = urllib.request.Request(rss_url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=15) as response:
-        xml_data = response.read()
+    xml_data: bytes | None = None
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=15) as response:
+                xml_data = response.read()
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (429, 500, 502, 503, 504) or attempt == max_attempts:
+                raise
+            delay = base_delay * attempt
+            print(
+                f"[RSS] HTTP {exc.code} on attempt {attempt}/{max_attempts}; "
+                f"retrying in {delay:.0f}s..."
+            )
+            time.sleep(delay)
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if attempt == max_attempts:
+                raise
+            delay = base_delay * attempt
+            print(
+                f"[RSS] Network error ({exc}) on attempt {attempt}/{max_attempts}; "
+                f"retrying in {delay:.0f}s..."
+            )
+            time.sleep(delay)
+
+    assert xml_data is not None
 
     root = ET.fromstring(xml_data)
     ns = {
@@ -266,7 +294,11 @@ def main() -> None:
     webhook_url = require_env("DISCORD_WEBHOOK_URL")
 
     seen = load_seen_videos()
-    entries = fetch_rss_entries(channel_id)
+    try:
+        entries = fetch_rss_entries(channel_id)
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+        print(f"Failed to fetch RSS feed after retries: {exc}. Will retry next run.")
+        return
 
     # Seed existing videos on first run without triggering summaries
     if not seen and entries:
