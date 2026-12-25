@@ -107,7 +107,13 @@ def summarize_video(
     video_url: str, api_key: str, model: str | None = None
 ) -> str:
     """Generate a condensed video summary using Gemini, with fallback on 503/server errors."""
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            timeout=180_000,  # 3 min per model attempt (milliseconds)
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
     prompt = (
         "You are an NBA fantasy basketball assistant summarizing this video for a 9-cat, 12-team "
         "league manager making add, drop, hold, and streaming decisions.\n\n"
