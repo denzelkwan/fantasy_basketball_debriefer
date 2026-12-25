@@ -112,19 +112,23 @@ def summarize_video(
         "You are an NBA fantasy basketball assistant summarizing this video for a 9-cat, 12-team "
         "league manager making add, drop, hold, and streaming decisions.\n\n"
         "Rules:\n"
-        "- Report ONLY players, injuries, trades, schedule notes, and recommendations mentioned in the video.\n"
+        "- Cover the ENTIRE video through to the very end—do not stop halfway or fill up on early games.\n"
+        "- Report ONLY players, teams, injuries, trades, schedule notes, and recommendations explicitly "
+        "stated in the video. Never guess team names or injured teammates from outside memory.\n"
         "- Measure the speaker's actual intent: ONLY assign ADD, STREAM, HOLD, BUY LOW, SELL HIGH, DROP, "
         "IGNORE, or WATCH when the speaker explicitly recommends or clearly signals that action.\n"
+        "- Your [VERDICT] MUST match your reason (e.g., never tag [ADD] if you write 'don't chase', "
+        "never tag [WATCH] if you write 'ignore').\n"
+        "- Use HOLD ONLY for borderline/slumping players where the speaker actively argues against dropping "
+        "them. Do NOT list obvious must-roster stars having routine games.\n"
         "- Use WATCH only if he tells viewers to monitor/wait-and-see on a player (e.g., minutes or role trend). "
         "If he is just reading out stat lines with no action or trend indicated, OMIT that player completely.\n"
-        "- Never force or guess an action when the speaker is neutral or undecided.\n"
         "- Prioritize 9-cat value (categories, efficiency, minutes/usage) and 12-team relevance. "
         "Omit `(12T)` by default; only add `(10T)`, `(14T)`, or `(10T/12T/14T)` when the creator "
         "specifies another league size.\n"
         "- Ignore intros, sponsor reads, and non-fantasy banter.\n"
-        "- Keep the entire response under 3,500 characters.\n"
         "- Use Discord-friendly markdown (`###` headings, bold text, and bullet points only; NO markdown tables).\n"
-        "- Be ultra-concise—use short fragments, not full paragraphs.\n\n"
+        "- Be ultra-concise—use short fragments (<=12 words per bullet), not full paragraphs.\n\n"
         "Format your response using these exact sections (omit any empty section):\n\n"
         "### 📅 Big Picture & Schedule\n"
         "- Key team schedules (e.g., high-volume game weeks or schedule traps) and multi-player injury/trade ripples.\n\n"
@@ -178,34 +182,64 @@ def summarize_video(
     raise last_error or RuntimeError("All Gemini models failed.")
 
 
+def split_for_discord(text: str, max_len: int = 3900) -> list[str]:
+    """Split text into chunks at newline boundaries within Discord's embed limit."""
+    if len(text) <= max_len:
+        return [text]
+
+    chunks: list[str] = []
+    current = ""
+    for line in text.splitlines(keepends=True):
+        if len(line) > max_len:
+            if current:
+                chunks.append(current.rstrip())
+                current = ""
+            for i in range(0, len(line), max_len):
+                chunks.append(line[i : i + max_len].rstrip())
+            continue
+
+        if current and len(current) + len(line) > max_len:
+            chunks.append(current.rstrip())
+            current = line
+        else:
+            current += line
+
+    if current.strip():
+        chunks.append(current.rstrip())
+    return chunks
+
+
 def send_discord_message(title: str, url: str, summary: str, webhook_url: str) -> None:
-    """Post the video summary to Discord as an embed."""
-    # Discord embeds allow up to 4,096 characters in the description
-    truncated_summary = summary[:4000] + ("..." if len(summary) > 4000 else "")
+    """Post the video summary to Discord as one or more embeds without truncating."""
+    chunks = split_for_discord(summary)
+    total = len(chunks)
 
-    payload = {
-        "embeds": [
-            {
-                "title": title[:256],
-                "url": url,
-                "description": truncated_summary,
-                "color": 16711680,  # YouTube red
-            }
-        ],
-    }
+    for idx, chunk in enumerate(chunks, start=1):
+        suffix = f" (Part {idx}/{total})" if total > 1 else ""
+        embed_title = title[: 256 - len(suffix)] + suffix
+        payload = {
+            "embeds": [
+                {
+                    "title": embed_title,
+                    "url": url,
+                    "description": chunk,
+                    "color": 16711680,  # YouTube red
+                }
+            ],
+        }
 
-    req = urllib.request.Request(
-        webhook_url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=15) as response:
-        if response.status not in (200, 204):
-            raise RuntimeError(f"Discord returned status {response.status}")
+        req = urllib.request.Request(
+            webhook_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as response:
+            if response.status not in (200, 204):
+                raise RuntimeError(f"Discord returned status {response.status}")
 
 
 def parse_args() -> argparse.Namespace:

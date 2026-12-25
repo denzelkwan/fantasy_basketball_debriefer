@@ -1,4 +1,5 @@
 import io
+import json
 import unittest
 import urllib.error
 from contextlib import redirect_stdout
@@ -154,6 +155,50 @@ class TestMainRssFailure(unittest.TestCase):
 
         self.assertIn("Failed to fetch RSS feed after retries", buf.getvalue())
         mock_save_seen.assert_not_called()
+
+
+class TestDiscordChunking(unittest.TestCase):
+    def test_short_text_single_chunk(self) -> None:
+        self.assertEqual(summarize.split_for_discord("hello", max_len=100), ["hello"])
+
+    def test_splits_on_newline_boundaries_without_losing_lines(self) -> None:
+        lines = [f"- Player {i}: reason" for i in range(10)]
+        text = "\n".join(lines)
+
+        chunks = summarize.split_for_discord(text, max_len=55)
+
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), 55)
+        self.assertEqual("\n".join(chunks), text)
+
+    def test_hard_splits_oversized_single_line(self) -> None:
+        text = "x" * 120
+        chunks = summarize.split_for_discord(text, max_len=50)
+        self.assertEqual([len(c) for c in chunks], [50, 50, 20])
+
+    @patch("summarize.urllib.request.urlopen")
+    def test_send_discord_message_posts_multiple_parts(
+        self, mock_urlopen: MagicMock
+    ) -> None:
+        resp = MagicMock()
+        resp.status = 204
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        mock_urlopen.return_value = resp
+
+        long_summary = "\n".join([f"- **[ADD] Player {i}** — *Reason text here*" for i in range(120)])
+        summarize.send_discord_message(
+            "Big Recap", "https://youtube.com/watch?v=abc", long_summary, "https://discord.com/api/webhooks/test"
+        )
+
+        self.assertEqual(mock_urlopen.call_count, 2)
+        first_payload = json.loads(mock_urlopen.call_args_list[0].args[0].data.decode("utf-8"))
+        second_payload = json.loads(mock_urlopen.call_args_list[1].args[0].data.decode("utf-8"))
+        self.assertEqual(first_payload["embeds"][0]["title"], "Big Recap (Part 1/2)")
+        self.assertEqual(second_payload["embeds"][0]["title"], "Big Recap (Part 2/2)")
+        self.assertLessEqual(len(first_payload["embeds"][0]["description"]), 3900)
+        self.assertLessEqual(len(second_payload["embeds"][0]["description"]), 3900)
 
 
 if __name__ == "__main__":
