@@ -32,6 +32,8 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           YOUTUBE_CHANNEL_ID_2: ${{ secrets.YOUTUBE_CHANNEL_ID_2 || vars.YOUTUBE_CHANNEL_ID_2 }}
           DISCORD_WEBHOOK_URL_2: ${{ secrets.DISCORD_WEBHOOK_URL_2 }}
+          YOUTUBE_CHANNEL_ID_3: ${{ secrets.YOUTUBE_CHANNEL_ID_3 || vars.YOUTUBE_CHANNEL_ID_3 }}
+          DISCORD_WEBHOOK_URL_3: ${{ secrets.DISCORD_WEBHOOK_URL_3 }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python summarize.py
 
