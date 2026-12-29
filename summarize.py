@@ -34,18 +34,42 @@ def require_env(name: str) -> str:
     return value
 
 
-def load_seen_videos() -> list[str]:
-    """Load previously processed video IDs from disk."""
-    if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return []
+def load_channels() -> list[tuple[str, str]]:
+    """Load (channel_id, webhook_url) pairs from env vars (primary + _2, _3, ...)."""
+    channels = [
+        (require_env("YOUTUBE_CHANNEL_ID"), require_env("DISCORD_WEBHOOK_URL"))
+    ]
+    index = 2
+    while True:
+        channel_id = os.environ.get(f"YOUTUBE_CHANNEL_ID_{index}", "").strip()
+        if not channel_id:
+            break
+        webhook_url = require_env(f"DISCORD_WEBHOOK_URL_{index}")
+        channels.append((channel_id, webhook_url))
+        index += 1
+    return channels
 
 
-def save_seen_videos(video_ids: list[str]) -> None:
-    """Persist the most recent 100 processed video IDs to disk."""
+def load_seen_videos(primary_channel_id: str | None = None) -> dict[str, list[str]]:
+    """Load per-channel processed video IDs, migrating legacy list format if needed."""
+    if not os.path.exists(STATE_FILE):
+        return {}
+    with open(STATE_FILE, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, list):
+        if not primary_channel_id:
+            return {}
+        return {primary_channel_id: data}
+    if isinstance(data, dict):
+        return {str(k): list(v) for k, v in data.items()}
+    return {}
+
+
+def save_seen_videos(seen_by_channel: dict[str, list[str]]) -> None:
+    """Persist the most recent 100 processed video IDs per channel to disk."""
+    trimmed = {cid: ids[-100:] for cid, ids in seen_by_channel.items()}
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(video_ids[-100:], f, indent=2)
+        json.dump(trimmed, f, indent=2)
 
 
 def fetch_rss_entries(
@@ -329,37 +353,50 @@ def main() -> None:
         run_test_mode(args)
         return
 
-    channel_id = require_env("YOUTUBE_CHANNEL_ID")
+    channels = load_channels()
     api_key = require_env("GEMINI_API_KEY")
-    webhook_url = require_env("DISCORD_WEBHOOK_URL")
+    primary_channel_id = channels[0][0]
+    seen_by_channel = load_seen_videos(primary_channel_id)
 
-    seen = load_seen_videos()
-    try:
-        entries = fetch_rss_entries(channel_id)
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
-        print(f"Failed to fetch RSS feed after retries: {exc}. Will retry next run.")
-        return
-
-    # Seed existing videos on first run without triggering summaries
-    if not seen and entries:
-        print("First run detected. Seeding existing videos without summarizing.")
-        save_seen_videos([e["id"] for e in entries])
-        return
-
-    new_entries = [e for e in entries if e["id"] not in seen]
-    if not new_entries:
-        print("No new videos found.")
-        return
-
-    for video in new_entries:
-        print(f"Summarizing: {video['title']} ({video['url']})")
+    for channel_id, webhook_url in channels:
+        print(f"Checking channel: {channel_id}")
         try:
-            summary = summarize_video(video["url"], api_key, model=args.model)
-            send_discord_message(video["title"], video["url"], summary, webhook_url)
-            seen.append(video["id"])
-            save_seen_videos(seen)
-        except Exception as e:
-            print(f"Failed to process {video['id']}: {e}")
+            entries = fetch_rss_entries(channel_id)
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+            print(
+                f"Failed to fetch RSS feed for {channel_id} after retries: {exc}. "
+                "Will retry next run."
+            )
+            continue
+
+        seen = seen_by_channel.setdefault(channel_id, [])
+
+        # Seed existing videos on a channel's first run without triggering summaries
+        if not seen and entries:
+            print(
+                f"First run detected for {channel_id}. "
+                "Seeding existing videos without summarizing."
+            )
+            seen_by_channel[channel_id] = [e["id"] for e in entries]
+            save_seen_videos(seen_by_channel)
+            continue
+
+        new_entries = [e for e in entries if e["id"] not in seen]
+        if not new_entries:
+            print(f"No new videos found for {channel_id}.")
+            continue
+
+        for video in new_entries:
+            print(f"Summarizing: {video['title']} ({video['url']})")
+            try:
+                summary = summarize_video(video["url"], api_key, model=args.model)
+                send_discord_message(
+                    video["title"], video["url"], summary, webhook_url
+                )
+                seen.append(video["id"])
+                save_seen_videos(seen_by_channel)
+            except Exception as e:
+                print(f"Failed to process {video['id']}: {e}")
 
 
 if __name__ == "__main__":

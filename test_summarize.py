@@ -129,7 +129,7 @@ class TestFetchRssEntries(unittest.TestCase):
 class TestMainRssFailure(unittest.TestCase):
     @patch("summarize.save_seen_videos")
     @patch("summarize.fetch_rss_entries")
-    @patch("summarize.load_seen_videos", return_value=["already_seen"])
+    @patch("summarize.load_seen_videos", return_value={"UC123": ["already_seen"]})
     @patch("summarize.load_dotenv")
     @patch(
         "summarize.os.environ",
@@ -153,8 +153,100 @@ class TestMainRssFailure(unittest.TestCase):
         with redirect_stdout(buf):
             summarize.main()
 
-        self.assertIn("Failed to fetch RSS feed after retries", buf.getvalue())
+        self.assertIn("Failed to fetch RSS feed for UC123 after retries", buf.getvalue())
         mock_save_seen.assert_not_called()
+
+
+class TestMultiChannel(unittest.TestCase):
+    @patch(
+        "summarize.os.environ",
+        {
+            "YOUTUBE_CHANNEL_ID": "UC1",
+            "DISCORD_WEBHOOK_URL": "https://discord.com/api/webhooks/1",
+            "YOUTUBE_CHANNEL_ID_2": "UC2",
+            "DISCORD_WEBHOOK_URL_2": "https://discord.com/api/webhooks/2",
+        },
+    )
+    def test_load_channels_reads_numbered_pairs(self) -> None:
+        self.assertEqual(
+            summarize.load_channels(),
+            [
+                ("UC1", "https://discord.com/api/webhooks/1"),
+                ("UC2", "https://discord.com/api/webhooks/2"),
+            ],
+        )
+
+    @patch(
+        "summarize.os.environ",
+        {
+            "YOUTUBE_CHANNEL_ID": "UC1",
+            "DISCORD_WEBHOOK_URL": "https://discord.com/api/webhooks/1",
+            "YOUTUBE_CHANNEL_ID_2": "UC2",
+        },
+    )
+    def test_load_channels_requires_matching_webhook(self) -> None:
+        with self.assertRaises(RuntimeError) as ctx:
+            summarize.load_channels()
+        self.assertIn("DISCORD_WEBHOOK_URL_2", str(ctx.exception))
+
+    def test_load_seen_videos_migrates_legacy_list(self) -> None:
+        with (
+            patch("summarize.os.path.exists", return_value=True),
+            patch("builtins.open", return_value=io.StringIO('["old1", "old2"]')),
+        ):
+            migrated = summarize.load_seen_videos("UC1")
+        self.assertEqual(migrated, {"UC1": ["old1", "old2"]})
+
+    @patch("summarize.save_seen_videos")
+    @patch("summarize.send_discord_message")
+    @patch("summarize.summarize_video", return_value="summary text")
+    @patch("summarize.fetch_rss_entries")
+    @patch("summarize.load_seen_videos", return_value={"UC1": ["vid_old"]})
+    @patch("summarize.load_dotenv")
+    @patch(
+        "summarize.os.environ",
+        {
+            "YOUTUBE_CHANNEL_ID": "UC1",
+            "DISCORD_WEBHOOK_URL": "https://discord.com/api/webhooks/1",
+            "YOUTUBE_CHANNEL_ID_2": "UC2",
+            "DISCORD_WEBHOOK_URL_2": "https://discord.com/api/webhooks/2",
+            "GEMINI_API_KEY": "fake-key",
+        },
+    )
+    @patch("sys.argv", ["summarize.py"])
+    def test_main_summarizes_new_and_seeds_second_channel(
+        self,
+        _mock_dotenv: MagicMock,
+        _mock_load_seen: MagicMock,
+        mock_fetch_rss: MagicMock,
+        mock_summarize: MagicMock,
+        mock_discord: MagicMock,
+        mock_save_seen: MagicMock,
+    ) -> None:
+        mock_fetch_rss.side_effect = [
+            [
+                {"id": "vid_old", "title": "Old", "url": "https://youtube.com/watch?v=vid_old"},
+                {"id": "vid_new", "title": "New", "url": "https://youtube.com/watch?v=vid_new"},
+            ],
+            [
+                {"id": "c2_v1", "title": "C2 Old", "url": "https://youtube.com/watch?v=c2_v1"},
+            ],
+        ]
+
+        summarize.main()
+
+        mock_summarize.assert_called_once_with(
+            "https://youtube.com/watch?v=vid_new", "fake-key", model=None
+        )
+        mock_discord.assert_called_once_with(
+            "New",
+            "https://youtube.com/watch?v=vid_new",
+            "summary text",
+            "https://discord.com/api/webhooks/1",
+        )
+        self.assertEqual(mock_save_seen.call_count, 2)
+        final_state = mock_save_seen.call_args.args[0]
+        self.assertEqual(final_state, {"UC1": ["vid_old", "vid_new"], "UC2": ["c2_v1"]})
 
 
 class TestDiscordChunking(unittest.TestCase):

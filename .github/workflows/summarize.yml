@@ -28,9 +28,11 @@ jobs:
 
       - name: Run summary script
         env:
-          YOUTUBE_CHANNEL_ID: ${{ secrets.YOUTUBE_CHANNEL_ID }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          YOUTUBE_CHANNEL_ID: ${{ secrets.YOUTUBE_CHANNEL_ID || vars.YOUTUBE_CHANNEL_ID }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          YOUTUBE_CHANNEL_ID_2: ${{ secrets.YOUTUBE_CHANNEL_ID_2 || vars.YOUTUBE_CHANNEL_ID_2 }}
+          DISCORD_WEBHOOK_URL_2: ${{ secrets.DISCORD_WEBHOOK_URL_2 }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python summarize.py
 
       - name: Commit updated state file
